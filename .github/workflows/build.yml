@@ -1,0 +1,664 @@
+name: Build StrudsBounty JAR
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Generate Plugin Source & Config
+        run: |
+          rm -rf src target pom.xml
+          mkdir -p src/main/java/com/strudsen/bounty src/main/resources
+
+          cat << 'EOF' > src/main/resources/plugin.yml
+          name: StrudsBounty
+          version: 1.0.0
+          main: com.strudsen.bounty.StrudsBounty
+          api-version: '1.21'
+          softdepend: [StrudEconomy, DonutEconomy]
+          description: Stackable player bounties with Confirm/Deny GUI and paginated Bounty Board
+          commands:
+            bounty:
+              description: View active bounties or place a bounty on a player
+              usage: /bounty [add <player> <amount> | check <player> | remove <player>]
+              aliases: [bounties]
+          permissions:
+            strudsbounty.admin:
+              description: Force-remove player bounties
+              default: op
+          EOF
+
+          cat << 'EOF' > pom.xml
+          <project xmlns="http://maven.apache.org/POM/4.0.0"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+              <modelVersion>4.0.0</modelVersion>
+              <groupId>com.strudsen</groupId>
+              <artifactId>StrudsBounty</artifactId>
+              <version>1.0.0</version>
+              <packaging>jar</packaging>
+              <properties>
+                  <maven.compiler.source>21</maven.compiler.source>
+                  <maven.compiler.target>21</maven.compiler.target>
+                  <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+              </properties>
+              <repositories>
+                  <repository>
+                      <id>papermc</id>
+                      <url>https://repo.papermc.io/repository/maven-public/</url>
+                  </repository>
+              </repositories>
+              <dependencies>
+                  <dependency>
+                      <groupId>io.papermc.paper</groupId>
+                      <artifactId>paper-api</artifactId>
+                      <version>1.21.4-R0.1-SNAPSHOT</version>
+                      <scope>provided</scope>
+                  </dependency>
+              </dependencies>
+              <build>
+                  <plugins>
+                      <plugin>
+                          <groupId>org.apache.maven.plugins</groupId>
+                          <artifactId>maven-compiler-plugin</artifactId>
+                          <version>3.13.0</version>
+                      </plugin>
+                  </plugins>
+              </build>
+          </project>
+          EOF
+
+          cat << 'EOF' > src/main/java/com/strudsen/bounty/StrudsBounty.java
+          package com.strudsen.bounty;
+
+          import net.kyori.adventure.text.Component;
+          import net.kyori.adventure.text.format.NamedTextColor;
+          import net.kyori.adventure.text.format.TextDecoration;
+          import org.bukkit.Bukkit;
+          import org.bukkit.Material;
+          import org.bukkit.NamespacedKey;
+          import org.bukkit.OfflinePlayer;
+          import org.bukkit.Sound;
+          import org.bukkit.command.Command;
+          import org.bukkit.command.CommandExecutor;
+          import org.bukkit.command.CommandSender;
+          import org.bukkit.command.TabCompleter;
+          import org.bukkit.configuration.ConfigurationSection;
+          import org.bukkit.configuration.file.YamlConfiguration;
+          import org.bukkit.entity.Player;
+          import org.bukkit.event.EventHandler;
+          import org.bukkit.event.EventPriority;
+          import org.bukkit.event.Listener;
+          import org.bukkit.event.entity.PlayerDeathEvent;
+          import org.bukkit.event.inventory.InventoryClickEvent;
+          import org.bukkit.event.inventory.InventoryDragEvent;
+          import org.bukkit.inventory.Inventory;
+          import org.bukkit.inventory.InventoryHolder;
+          import org.bukkit.inventory.ItemFlag;
+          import org.bukkit.inventory.ItemStack;
+          import org.bukkit.inventory.meta.ItemMeta;
+          import org.bukkit.inventory.meta.SkullMeta;
+          import org.bukkit.persistence.PersistentDataType;
+          import org.bukkit.plugin.Plugin;
+          import org.bukkit.plugin.java.JavaPlugin;
+          import org.jetbrains.annotations.NotNull;
+
+          import java.io.File;
+          import java.io.IOException;
+          import java.util.*;
+
+          public class StrudsBounty extends JavaPlugin implements CommandExecutor, TabCompleter, Listener {
+
+              private File dataFile;
+              private YamlConfiguration dataConfig;
+              private NamespacedKey actionKey;
+
+              private final Map<UUID, BountyRecord> bounties = new HashMap<>();
+
+              private static final class BountyRecord {
+                  final UUID targetUuid;
+                  String targetName;
+                  long amount;
+                  String lastPlacerName;
+                  long updatedAt;
+
+                  BountyRecord(UUID targetUuid, String targetName, long amount, String lastPlacerName, long updatedAt) {
+                      this.targetUuid = targetUuid;
+                      this.targetName = targetName;
+                      this.amount = amount;
+                      this.lastPlacerName = lastPlacerName;
+                      this.updatedAt = updatedAt;
+                  }
+              }
+
+              private static final class ConfirmHolder implements InventoryHolder {
+                  final UUID targetUuid;
+                  final String targetName;
+                  final long addAmount;
+                  Inventory inv;
+
+                  ConfirmHolder(UUID targetUuid, String targetName, long addAmount) {
+                      this.targetUuid = targetUuid;
+                      this.targetName = targetName;
+                      this.addAmount = addAmount;
+                  }
+
+                  @Override
+                  public @NotNull Inventory getInventory() {
+                      return inv;
+                  }
+              }
+
+              private static final class BoardHolder implements InventoryHolder {
+                  final int page;
+                  Inventory inv;
+
+                  BoardHolder(int page) {
+                      this.page = page;
+                  }
+
+                  @Override
+                  public @NotNull Inventory getInventory() {
+                      return inv;
+                  }
+              }
+
+              @Override
+              public void onEnable() {
+                  this.dataFile = new File(getDataFolder(), "bounties.yml");
+                  this.actionKey = new NamespacedKey(this, "bounty_action");
+                  loadBounties();
+
+                  if (getCommand("bounty") != null) {
+                      getCommand("bounty").setExecutor(this);
+                      getCommand("bounty").setTabCompleter(this);
+                  }
+                  getServer().getPluginManager().registerEvents(this, this);
+                  getLogger().info("StrudsBounty v1.0.0 enabled! Loaded " + bounties.size() + " active bounties.");
+              }
+
+              @Override
+              public void onDisable() {
+                  saveBounties();
+              }
+
+              // ==================== COMMANDS ====================
+
+              @Override
+              public boolean onCommand(@NotNull CommandSender sender, @NotNull Command command, @NotNull String label, @NotNull String[] args) {
+                  if (!(sender instanceof Player player)) {
+                      sender.sendMessage(Component.text("Only players can use /bounty.", NamedTextColor.RED));
+                      return true;
+                  }
+
+                  if (args.length == 0) {
+                      openBountyBoard(player, 0);
+                      return true;
+                  }
+
+                  String sub = args[0].toLowerCase(Locale.ROOT);
+
+                  if (sub.equals("add") || sub.equals("set")) {
+                      if (args.length < 3) {
+                          player.sendMessage(Component.text("Usage: /bounty add <player> <amount>", NamedTextColor.YELLOW));
+                          return true;
+                      }
+                      OfflinePlayer target = resolvePlayer(args[1]);
+                      if (target == null || (!target.hasPlayedBefore() && !target.isOnline())) {
+                          player.sendMessage(Component.text("[Bounty] Player '" + args[1] + "' has never joined the server.", NamedTextColor.RED));
+                          return true;
+                      }
+                      if (target.getUniqueId().equals(player.getUniqueId())) {
+                          player.sendMessage(Component.text("[Bounty] You cannot place a bounty on yourself!", NamedTextColor.RED));
+                          return true;
+                      }
+
+                      long amount;
+                      try {
+                          amount = parseMoneyInput(args[2]);
+                          if (amount < 1L) throw new NumberFormatException();
+                      } catch (Exception ex) {
+                          player.sendMessage(Component.text("[Bounty] Invalid amount: " + args[2] + " (examples: 1, 10k, 20m, 1b)", NamedTextColor.RED));
+                          return true;
+                      }
+
+                      if (getBalance(player.getUniqueId()) < amount) {
+                          player.sendMessage(Component.text("[Bounty] You don't have " + formatMoney(amount) + " to place this bounty!", NamedTextColor.RED));
+                          return true;
+                      }
+
+                      String targetName = target.getName() != null ? target.getName() : args[1];
+                      openConfirmGui(player, target.getUniqueId(), targetName, amount);
+                      return true;
+                  }
+
+                  if (sub.equals("check")) {
+                      if (args.length < 2) {
+                          player.sendMessage(Component.text("Usage: /bounty check <player>", NamedTextColor.YELLOW));
+                          return true;
+                      }
+                      OfflinePlayer target = resolvePlayer(args[1]);
+                      if (target == null) {
+                          player.sendMessage(Component.text("[Bounty] Player not found.", NamedTextColor.RED));
+                          return true;
+                      }
+                      BountyRecord rec = bounties.get(target.getUniqueId());
+                      String name = target.getName() != null ? target.getName() : args[1];
+                      if (rec == null || rec.amount <= 0L) {
+                          player.sendMessage(Component.text("[Bounty] " + name + " currently has no active bounty.", NamedTextColor.GRAY));
+                      } else {
+                          player.sendMessage(Component.text("[Bounty] ", NamedTextColor.GOLD, TextDecoration.BOLD)
+                                  .append(Component.text(rec.targetName + " has a bounty of ", NamedTextColor.YELLOW))
+                                  .append(Component.text(formatMoney(rec.amount), NamedTextColor.GREEN, TextDecoration.BOLD))
+                                  .append(Component.text("!", NamedTextColor.YELLOW)));
+                      }
+                      return true;
+                  }
+
+                  if (sub.equals("remove") || sub.equals("clear")) {
+                      if (!player.isOp() && !player.hasPermission("strudsbounty.admin")) {
+                          player.sendMessage(Component.text("[Bounty] Only admins can force-remove bounties.", NamedTextColor.RED));
+                          return true;
+                      }
+                      if (args.length < 2) {
+                          player.sendMessage(Component.text("Usage: /bounty remove <player>", NamedTextColor.YELLOW));
+                          return true;
+                      }
+                      OfflinePlayer target = resolvePlayer(args[1]);
+                      if (target == null || bounties.remove(target.getUniqueId()) == null) {
+                          player.sendMessage(Component.text("[Bounty] That player has no active bounty.", NamedTextColor.RED));
+                          return true;
+                      }
+                      saveBounties();
+                      player.sendMessage(Component.text("[Bounty] Removed bounty from " + (target.getName() != null ? target.getName() : args[1]) + ".", NamedTextColor.GREEN));
+                      return true;
+                  }
+
+                  player.sendMessage(Component.text("Usage: /bounty | /bounty add <player> <amount> | /bounty check <player>", NamedTextColor.YELLOW));
+                  return true;
+              }
+
+              @Override
+              public List<String> onTabComplete(@NotNull CommandSender sender, @NotNull Command command, @NotNull String alias, @NotNull String[] args) {
+                  List<String> out = new ArrayList<>();
+                  if (args.length == 1) {
+                      String p = args[0].toLowerCase(Locale.ROOT);
+                      List<String> subs = new ArrayList<>(List.of("add", "check"));
+                      if (sender.isOp() || sender.hasPermission("strudsbounty.admin")) subs.add("remove");
+                      for (String s : subs) if (s.startsWith(p)) out.add(s);
+                  } else if (args.length == 2 && (args[0].equalsIgnoreCase("add") || args[0].equalsIgnoreCase("check") || args[0].equalsIgnoreCase("remove"))) {
+                      String p = args[1].toLowerCase(Locale.ROOT);
+                      for (Player online : Bukkit.getOnlinePlayers()) {
+                          if (online.getName().toLowerCase(Locale.ROOT).startsWith(p)) out.add(online.getName());
+                      }
+                  } else if (args.length == 3 && args[0].equalsIgnoreCase("add")) {
+                      out.addAll(List.of("1", "10k", "100k", "1m", "20m"));
+                  }
+                  return out;
+              }
+
+              // ==================== CONFIRM / DENY GUI ====================
+
+              private void openConfirmGui(Player placer, UUID targetUuid, String targetName, long addAmount) {
+                  ConfirmHolder holder = new ConfirmHolder(targetUuid, targetName, addAmount);
+                  Inventory inv = Bukkit.createInventory(holder, 27, Component.text("Confirm Bounty - " + targetName, NamedTextColor.DARK_RED, TextDecoration.BOLD));
+                  holder.inv = inv;
+
+                  ItemStack filler = menuBtn(Material.GRAY_STAINED_GLASS_PANE, " ", List.of(), null);
+                  for (int i = 0; i < 27; i++) inv.setItem(i, filler);
+
+                  BountyRecord existing = bounties.get(targetUuid);
+                  long currentTotal = (existing != null) ? existing.amount : 0L;
+                  long newTotal = currentTotal + addAmount;
+
+                  inv.setItem(11, menuBtn(
+                          Material.LIME_WOOL,
+                          "CONFIRM BOUNTY",
+                          List.of(
+                                  "Add " + formatMoney(addAmount) + " to " + targetName,
+                                  "New Total Bounty: " + formatMoney(newTotal),
+                                  "0% Tax • Instant Placement"
+                          ),
+                          "CONFIRM_ADD"
+                  ));
+
+                  ItemStack head = new ItemStack(Material.PLAYER_HEAD);
+                  SkullMeta meta = (SkullMeta) head.getItemMeta();
+                  if (meta != null) {
+                      meta.setOwningPlayer(Bukkit.getOfflinePlayer(targetUuid));
+                      meta.displayName(Component.text(targetName, NamedTextColor.GOLD, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+                      List<Component> lore = new ArrayList<>();
+                      lore.add(Component.text("Adding: ", NamedTextColor.GRAY).append(Component.text(formatMoney(addAmount), NamedTextColor.GREEN, TextDecoration.BOLD)).decoration(TextDecoration.ITALIC, false));
+                      if (currentTotal > 0L) {
+                          lore.add(Component.text("Current Bounty: ", NamedTextColor.GRAY).append(Component.text(formatMoney(currentTotal), NamedTextColor.YELLOW)).decoration(TextDecoration.ITALIC, false));
+                          lore.add(Component.text("New Stacked Total: ", NamedTextColor.GRAY).append(Component.text(formatMoney(newTotal), NamedTextColor.GOLD, TextDecoration.BOLD)).decoration(TextDecoration.ITALIC, false));
+                      }
+                      meta.lore(lore);
+                      head.setItemMeta(meta);
+                  }
+                  inv.setItem(13, head);
+
+                  inv.setItem(15, menuBtn(
+                          Material.RED_WOOL,
+                          "DENY / CANCEL",
+                          List.of("Cancel placing this bounty", "No money will be taken"),
+                          "CANCEL_ADD"
+                  ));
+
+                  placer.openInventory(inv);
+              }
+
+              // ==================== PAGINATED BOUNTY BOARD GUI (/bounty) ====================
+
+              private void openBountyBoard(Player viewer, int page) {
+                  List<BountyRecord> sorted = new ArrayList<>(bounties.values());
+                  sorted.removeIf(r -> r.amount <= 0L);
+                  sorted.sort((a, b) -> {
+                      int cmp = Long.compare(b.amount, a.amount);
+                      return cmp != 0 ? cmp : Long.compare(b.updatedAt, a.updatedAt);
+                  });
+
+                  int perPage = 45;
+                  int maxPages = Math.max(1, (int) Math.ceil((double) sorted.size() / perPage));
+                  int safePage = Math.max(0, Math.min(page, maxPages - 1));
+
+                  BoardHolder holder = new BoardHolder(safePage);
+                  Inventory inv = Bukkit.createInventory(holder, 54, Component.text("Active Bounties (Page " + (safePage + 1) + "/" + maxPages + ")", NamedTextColor.DARK_RED, TextDecoration.BOLD));
+                  holder.inv = inv;
+
+                  if (sorted.isEmpty()) {
+                      inv.setItem(22, menuBtn(Material.BARRIER, "No Active Bounties", List.of("Use /bounty add <player> <amount>", "to place the first bounty!"), null));
+                  } else {
+                      int start = safePage * perPage;
+                      int end = Math.min(start + perPage, sorted.size());
+                      for (int i = start; i < end; i++) {
+                          BountyRecord rec = sorted.get(i);
+                          int rank = i + 1;
+                          boolean online = Bukkit.getPlayer(rec.targetUuid) != null;
+
+                          ItemStack head = new ItemStack(Material.PLAYER_HEAD);
+                          SkullMeta meta = (SkullMeta) head.getItemMeta();
+                          if (meta != null) {
+                              meta.setOwningPlayer(Bukkit.getOfflinePlayer(rec.targetUuid));
+                              meta.displayName(Component.text("#" + rank + " ", NamedTextColor.RED, TextDecoration.BOLD)
+                                      .append(Component.text(rec.targetName, NamedTextColor.GOLD, TextDecoration.BOLD))
+                                      .decoration(TextDecoration.ITALIC, false));
+                              meta.lore(List.of(
+                                      Component.text("Bounty: ", NamedTextColor.GRAY).append(Component.text(formatMoney(rec.amount), NamedTextColor.GREEN, TextDecoration.BOLD)).decoration(TextDecoration.ITALIC, false),
+                                      Component.text("Status: ", NamedTextColor.GRAY).append(Component.text(online ? "ONLINE" : "Offline", online ? NamedTextColor.GREEN : NamedTextColor.RED)).decoration(TextDecoration.ITALIC, false),
+                                      Component.text("Last Added By: ", NamedTextColor.GRAY).append(Component.text(rec.lastPlacerName, NamedTextColor.AQUA)).decoration(TextDecoration.ITALIC, false),
+                                      Component.empty(),
+                                      Component.text("Kill this player to claim 100% of the bounty!", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false)
+                              ));
+                              head.setItemMeta(meta);
+                          }
+                          inv.setItem(i - start, head);
+                      }
+                  }
+
+                  ItemStack filler = menuBtn(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null);
+                  for (int i = 45; i < 54; i++) inv.setItem(i, filler);
+
+                  if (safePage > 0) inv.setItem(45, menuBtn(Material.ARROW, "Previous Page", List.of("Go to Page " + safePage), "BOARD_PREV"));
+                  inv.setItem(49, menuBtn(Material.BOOK, "Refresh Bounties", List.of("Total Active Bounties: " + sorted.size(), "Use /bounty add <player> <amount>"), "BOARD_REFRESH"));
+                  if (safePage < maxPages - 1) inv.setItem(53, menuBtn(Material.ARROW, "Next Page", List.of("Go to Page " + (safePage + 2)), "BOARD_NEXT"));
+
+                  viewer.openInventory(inv);
+              }
+
+              // ==================== GUI CLICK / DRAG EVENTS ====================
+
+              @EventHandler
+              public void onGuiDrag(InventoryDragEvent event) {
+                  InventoryHolder h = event.getInventory().getHolder();
+                  if (h instanceof ConfirmHolder || h instanceof BoardHolder) event.setCancelled(true);
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST)
+              public void onGuiClick(InventoryClickEvent event) {
+                  if (!(event.getWhoClicked() instanceof Player player)) return;
+                  InventoryHolder h = event.getInventory().getHolder();
+                  if (!(h instanceof ConfirmHolder) && !(h instanceof BoardHolder)) return;
+
+                  event.setCancelled(true);
+                  if (event.getClickedInventory() != event.getInventory()) return;
+
+                  ItemStack clicked = event.getCurrentItem();
+                  if (clicked == null || !clicked.hasItemMeta()) return;
+                  String act = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
+                  if (act == null) return;
+
+                  if (h instanceof ConfirmHolder ch) {
+                      player.closeInventory();
+                      if (act.equals("CANCEL_ADD")) {
+                          player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
+                          player.sendMessage(Component.text("[Bounty] Cancelled bounty placement.", NamedTextColor.RED));
+                          return;
+                      }
+                      if (act.equals("CONFIRM_ADD")) {
+                          if (!withdrawMoney(player.getUniqueId(), ch.addAmount)) {
+                              player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
+                              player.sendMessage(Component.text("[Bounty] You no longer have " + formatMoney(ch.addAmount) + "!", NamedTextColor.RED));
+                              return;
+                          }
+                          BountyRecord rec = bounties.get(ch.targetUuid);
+                          if (rec == null) {
+                              rec = new BountyRecord(ch.targetUuid, ch.targetName, ch.addAmount, player.getName(), System.currentTimeMillis());
+                              bounties.put(ch.targetUuid, rec);
+                          } else {
+                              rec.amount += ch.addAmount;
+                              rec.targetName = ch.targetName;
+                              rec.lastPlacerName = player.getName();
+                              rec.updatedAt = System.currentTimeMillis();
+                          }
+                          saveBounties();
+
+                          player.playSound(player.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 0.8f, 1.3f);
+                          Bukkit.broadcast(Component.text("☠ [BOUNTY] ", NamedTextColor.DARK_RED, TextDecoration.BOLD)
+                                  .append(Component.text(player.getName(), NamedTextColor.AQUA))
+                                  .append(Component.text(" added ", NamedTextColor.YELLOW))
+                                  .append(Component.text(formatMoney(ch.addAmount), NamedTextColor.GREEN, TextDecoration.BOLD))
+                                  .append(Component.text(" to ", NamedTextColor.YELLOW))
+                                  .append(Component.text(rec.targetName, NamedTextColor.GOLD, TextDecoration.BOLD))
+                                  .append(Component.text("'s bounty! (Total: ", NamedTextColor.YELLOW))
+                                  .append(Component.text(formatMoney(rec.amount), NamedTextColor.GREEN, TextDecoration.BOLD))
+                                  .append(Component.text(")", NamedTextColor.YELLOW)));
+                      }
+                      return;
+                  }
+
+                  if (h instanceof BoardHolder bh) {
+                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                      switch (act) {
+                          case "BOARD_PREV" -> openBountyBoard(player, bh.page - 1);
+                          case "BOARD_NEXT" -> openBountyBoard(player, bh.page + 1);
+                          case "BOARD_REFRESH" -> openBountyBoard(player, bh.page);
+                      }
+                  }
+              }
+
+              // ==================== PVP CLAIMING ====================
+
+              @EventHandler(priority = EventPriority.MONITOR)
+              public void onPlayerDeath(PlayerDeathEvent event) {
+                  Player victim = event.getEntity();
+                  Player killer = victim.getKiller();
+                  if (killer == null || killer.equals(victim)) return;
+
+                  BountyRecord rec = bounties.remove(victim.getUniqueId());
+                  if (rec == null || rec.amount <= 0L) return;
+
+                  long payout = rec.amount;
+                  saveBounties();
+                  depositMoney(killer.getUniqueId(), payout);
+
+                  killer.playSound(killer.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 0.9f, 1.2f);
+                  Bukkit.broadcast(Component.text("☠ [BOUNTY CLAIMED] ", NamedTextColor.DARK_RED, TextDecoration.BOLD)
+                          .append(Component.text(killer.getName(), NamedTextColor.GOLD, TextDecoration.BOLD))
+                          .append(Component.text(" killed ", NamedTextColor.YELLOW))
+                          .append(Component.text(victim.getName(), NamedTextColor.RED, TextDecoration.BOLD))
+                          .append(Component.text(" and claimed ", NamedTextColor.YELLOW))
+                          .append(Component.text(formatMoney(payout), NamedTextColor.GREEN, TextDecoration.BOLD))
+                          .append(Component.text("!", NamedTextColor.YELLOW)));
+              }
+
+              // ==================== ECONOMY BRIDGE & STORAGE ====================
+
+              private Plugin getEconomyPlugin() {
+                  Plugin eco = Bukkit.getPluginManager().getPlugin("StrudEconomy");
+                  if (eco == null) eco = Bukkit.getPluginManager().getPlugin("DonutEconomy");
+                  return (eco != null && eco.isEnabled()) ? eco : null;
+              }
+
+              private long getBalance(UUID uuid) {
+                  Plugin eco = getEconomyPlugin();
+                  if (eco == null) return 0L;
+                  try {
+                      return ((Number) eco.getClass().getMethod("getBalance", UUID.class).invoke(eco, uuid)).longValue();
+                  } catch (Exception ignored) {
+                      return 0L;
+                  }
+              }
+
+              private void depositMoney(UUID uuid, long amount) {
+                  Plugin eco = getEconomyPlugin();
+                  if (eco == null || amount <= 0L) return;
+                  try {
+                      eco.getClass().getMethod("deposit", UUID.class, long.class).invoke(eco, uuid, amount);
+                  } catch (Exception ignored) {}
+              }
+
+              private boolean withdrawMoney(UUID uuid, long amount) {
+                  Plugin eco = getEconomyPlugin();
+                  if (eco == null || amount <= 0L) return false;
+                  try {
+                      if (getBalance(uuid) < amount) return false;
+                      Object r = eco.getClass().getMethod("withdraw", UUID.class, long.class).invoke(eco, uuid, amount);
+                      return !(r instanceof Boolean b) || b;
+                  } catch (Exception ignored) {
+                      return false;
+                  }
+              }
+
+              private OfflinePlayer resolvePlayer(String name) {
+                  Player online = Bukkit.getPlayerExact(name);
+                  if (online != null) return online;
+                  for (BountyRecord rec : bounties.values()) {
+                      if (rec.targetName.equalsIgnoreCase(name)) return Bukkit.getOfflinePlayer(rec.targetUuid);
+                  }
+                  return Bukkit.getOfflinePlayer(name);
+              }
+
+              private long parseMoneyInput(String raw) {
+                  String s = raw.replace("$", "").replace(",", "").trim().toUpperCase(Locale.ROOT);
+                  double mult = 1.0;
+                  if (s.endsWith("B")) { mult = 1_000_000_000.0; s = s.substring(0, s.length() - 1); }
+                  else if (s.endsWith("M")) { mult = 1_000_000.0; s = s.substring(0, s.length() - 1); }
+                  else if (s.endsWith("K")) { mult = 1_000.0; s = s.substring(0, s.length() - 1); }
+                  return (long) Math.floor(Double.parseDouble(s) * mult);
+              }
+
+              private String formatMoney(long amount) {
+                  if (amount >= 1_000_000_000L) return "$" + trim(amount / 1_000_000_000.0) + "B";
+                  if (amount >= 1_000_000L) return "$" + trim(amount / 1_000_000.0) + "M";
+                  if (amount >= 1_000L) return "$" + trim(amount / 1_000.0) + "K";
+                  return "$" + amount;
+              }
+
+              private String trim(double d) {
+                  String s = String.format(Locale.US, "%.2f", d);
+                  while (s.contains(".") && (s.endsWith("0") || s.endsWith("."))) s = s.substring(0, s.length() - 1);
+                  return s;
+              }
+
+              private ItemStack menuBtn(Material mat, String name, List<String> loreLines, String action) {
+                  ItemStack item = new ItemStack(mat);
+                  ItemMeta meta = item.getItemMeta();
+                  meta.displayName(Component.text(name, NamedTextColor.WHITE, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+                  if (!loreLines.isEmpty()) {
+                      List<Component> lore = new ArrayList<>();
+                      for (String l : loreLines) lore.add(Component.text(l, NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false));
+                      meta.lore(lore);
+                  }
+                  meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
+                  if (action != null) meta.getPersistentDataContainer().set(actionKey, PersistentDataType.STRING, action);
+                  item.setItemMeta(meta);
+                  return item;
+              }
+
+              private void loadBounties() {
+                  bounties.clear();
+                  if (!dataFile.exists()) {
+                      getDataFolder().mkdirs();
+                      try { dataFile.createNewFile(); } catch (IOException ignored) {}
+                      return;
+                  }
+                  dataConfig = YamlConfiguration.loadConfiguration(dataFile);
+                  for (String key : dataConfig.getKeys(false)) {
+                      try {
+                          UUID uuid = UUID.fromString(key);
+                          ConfigurationSection sec = dataConfig.getConfigurationSection(key);
+                          if (sec == null) continue;
+                          long amt = sec.getLong("amount", 0L);
+                          if (amt <= 0L) continue;
+                          bounties.put(uuid, new BountyRecord(
+                                  uuid,
+                                  sec.getString("name", "Player"),
+                                  amt,
+                                  sec.getString("lastPlacer", "Unknown"),
+                                  sec.getLong("updatedAt", System.currentTimeMillis())
+                          ));
+                      } catch (Exception ignored) {}
+                  }
+              }
+
+              private void saveBounties() {
+                  dataConfig = new YamlConfiguration();
+                  for (BountyRecord rec : bounties.values()) {
+                      if (rec.amount <= 0L) continue;
+                      String base = rec.targetUuid.toString();
+                      dataConfig.set(base + ".name", rec.targetName);
+                      dataConfig.set(base + ".amount", rec.amount);
+                      dataConfig.set(base + ".lastPlacer", rec.lastPlacerName);
+                      dataConfig.set(base + ".updatedAt", rec.updatedAt);
+                  }
+                  try {
+                      getDataFolder().mkdirs();
+                      dataConfig.save(dataFile);
+                  } catch (IOException ignored) {}
+              }
+          }
+          EOF
+
+      - name: Use Google Maven Central Mirror
+        run: |
+          mkdir -p ~/.m2
+          cat << 'EOF' > ~/.m2/settings.xml
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>google-maven-central</id>
+                <name>GCS Maven Central mirror</name>
+                <url>https://maven-central.storage-download.googleapis.com/maven2</url>
+                <mirrorOf>central</mirrorOf>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+
+      - name: Compile JAR
+        run: mvn -B package
+
+      - name: Upload Plugin JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: StrudsBounty-1.0.0
+          path: target/StrudsBounty-1.0.0.jar
+          if-no-files-found: error
